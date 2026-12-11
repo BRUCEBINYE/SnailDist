@@ -40,13 +40,13 @@ def k2p_distance(seq1: str, seq2: str) -> float:
         else:
             transversions += 1
     if valid == 0:
-        return np.nan
+        return 1.0
     p = transitions / valid
     q = transversions / valid
     if 1 - 2*p - q <= 0 or 1 - 2*q <= 0:
-        return np.nan
+        return 1.0
     d = -0.5 * np.log(1 - 2*p - q) - 0.25 * np.log(1 - 2*q)
-    return d
+    return max(0.0, d)
 
 # ==================== 辅助函数 ====================
 def compute_pairwise_distances(sequences, dist_func, max_pairs=None):
@@ -114,35 +114,26 @@ def read_fasta_simple(file_path: str) -> List[str]:
 def process_class(args):
     cls, idx_list, sequences, dist_func, max_pairs, min_samples = args
     n = len(idx_list)
-    # 后备中心：取该类第一个样本（如果存在）
-    default_medoid = sequences[idx_list[0]] if n > 0 else None
-
     if n < min_samples:
-        # 样本不足，仍提供中心序列（第一个样本）
-        stats = {
+        return cls, {
             'n_samples': n,
             'mean': np.nan,
             'std': np.nan,
             'percentiles': {},
-            'medoid_seq': default_medoid
+            'medoid_seq': None
         }
-        return cls, stats
-
     class_seqs = [sequences[i] for i in idx_list]
     dists, _ = compute_pairwise_distances(class_seqs, dist_func, max_pairs=max_pairs)
     # 过滤无效距离
     dists = dists[~np.isnan(dists) & ~np.isinf(dists)]
     if len(dists) == 0:
-        # 无法计算有效内部距离，使用第一个样本作为中心
-        stats = {
+        return cls, {
             'n_samples': n,
             'mean': np.nan,
             'std': np.nan,
             'percentiles': {},
-            'medoid_seq': default_medoid
+            'medoid_seq': None
         }
-        return cls, stats
-
     medoid_idx, medoid_seq = find_medoid(class_seqs, dist_func)
     stats = {
         'n_samples': n,
@@ -322,8 +313,8 @@ if __name__ == '__main__':
 
 
 # python 07_build_coi_distance_refdb.py \
-# --fasta '/data1/yebin/SnailDist/data_comparison/seuqneces_Real79723_Gastropoda_SnailBaLLsp_TrainValTestIndptest.fasta' \
+# --fasta '/data1/yebin/SnailDist/data_comparison/CONTACTED_seuqneces_Real79723_Gastropoda_SnailBaLLsp_TrainValTestIndptest.fasta' \
 # --labels '/data1/yebin/SnailDist/data_comparison/labels_Real79723_Gastropoda_SnailBaLLsp_TrainValTestIndptest.txt' \
-# --output "/data1/yebin/SnailDist/data_comparison/k2p_reference.pkl" \
+# --output "/data1/yebin/SnailDist/data_comparison/multiBarcodes_k2p_reference.pkl" \
 # --metric k2p \
 # --workers 16
