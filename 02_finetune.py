@@ -1,25 +1,24 @@
-
 import numpy as np
 import torch
 import os
 from torch.utils.data import DataLoader, Subset
 from sklearn.model_selection import train_test_split, KFold
 
-# 导入你的模型和训练函数（根据实际路径调整）
+# Import your model and training functions (adjust according to actual paths)
 from model import CurriculumDMGHANmae
 from addMAEtrain import *
 from addMAEtest import load_test_labels, FixedMultiModalTesterMAE
 from dataset import MultiModalCOIDataset
-from train import HierarchicalLoss   # 或直接从 model 导入
+from train import HierarchicalLoss   # Or import directly from model
 
 DEVICE = torch.device("cuda:0")
 
 
 
 
-# ==================== 配置 ====================
-PRETRAINED_MODEL = "/data1/yebin/0.2_Species/SnailBaLLsp-v1.0/pretrained_models/addMAE_stage2_multimodal_fulltuning_BestMeanAcc.pt"
-FINAL_MODEL_SAVE_PATH = "/data1/yebin/SnailDist/saved_models/contrastive_model_Indp.pt"
+# ==================== Configuration ====================
+PRETRAINED_MODEL = "/data1/yebin/SnailBaLLsp-v1.0/pretrained_models/addMAE_stage2_multimodal_fulltuning_BestMeanAcc.pt"
+FINAL_MODEL_SAVE_PATH = "/data1/yebin/SnailDist_v1/saved_models/contrastive_model_Indp.pt"
 MERGED_DATA_TRAIN = "/data1/yebin/SnailDist/data/TrainValTestIndptest_data_SnailBaLLsp.pt"
 
 
@@ -42,13 +41,13 @@ base_config = {
 TEMPERATURE = 2.0
 EPOCHS = 50
 
-# ==================== 1. 加载合并后的训练集 ====================
+# ==================== 1. Load merged training set ====================
 print("Loading merged training data...")
 merged_data = torch.load(MERGED_DATA_TRAIN)
 print(f"merged training samples: {len(merged_data['coi'])}")
 
 
-# ==================== 2. 创建完整数据集对象 ====================
+# ==================== 2. Create full dataset object ====================
 full_dataset = MultiModalCOIDataset(
     embeddings_dict={
         'coi': merged_data['coi'],
@@ -63,10 +62,10 @@ full_dataset = MultiModalCOIDataset(
 )
 
 
-# ==================== 3. 修改训练函数以接受外部划分 ====================
-def train_model_fold(train_dataset, val_dataset, config, save_path):
+# ==================== 3. Modify training function to accept external splits ====================
+def train_model_fold(model, train_dataset, val_dataset, config, save_path):
     """
-    使用给定的训练和验证数据集训练模型（不进行内部随机拆分）。
+    Train the model using the given training and validation datasets (without internal random splitting).
     """
     def collate_fn(batch):
         collated = {
@@ -87,7 +86,7 @@ def train_model_fold(train_dataset, val_dataset, config, save_path):
         return collated
 
     train_loader = DataLoader(train_dataset, batch_size=config['batch_size'], shuffle=True,
-                              collate_fn=collate_fn, pin_memory=True, drop_last=True)
+                              collate_fn=collate_fn, pin_memory=True, drop_last=False)
     val_loader = DataLoader(val_dataset, batch_size=config['batch_size'], shuffle=False,
                             collate_fn=collate_fn, pin_memory=True)
 
@@ -101,7 +100,7 @@ def train_model_fold(train_dataset, val_dataset, config, save_path):
     cls_criterion = HierarchicalLoss(weights=config['loss_weights'])
     #cont_criterion = HierarchicalContrastiveLoss(temperature=TEMPERATURE, min_samples_per_class=MIN_SAMPLES)
 
-    best_val_acc = 0.0
+    best_val_acc = float('-inf')
     best_val_metrics = None
     patience_counter = 0
     patience = 10
@@ -132,9 +131,9 @@ def train_model_fold(train_dataset, val_dataset, config, save_path):
                 print(f"Epoch {epoch+1} | Batch {batch_idx+1}/{len(train_loader)} | "
                       f"Loss: {running_loss/(batch_idx+1):.4f} | Cls: {running_cls_loss/(batch_idx+1):.4f}")
 
-        # 验证
-        val_metrics = evaluate_model(model, val_loader, DEVICE)  # 返回每个层级的 acc 和 f1
-        # 计算平均准确率（所有层级平均，或只关注特定层级，这里用全部）
+        # Validation
+        val_metrics = evaluate_model(model, val_loader, DEVICE)  # Return acc and f1 for each level
+        # Compute average accuracy (average over all levels, or focus on specific levels; here we use all)
         current_acc = np.mean([val_metrics[level]['accuracy'] for level in val_metrics])
         print(f"Epoch {epoch+1} | Val Acc (mean all levels): {current_acc:.4f}")
         print("Validation per-level accuracy:")
@@ -145,6 +144,7 @@ def train_model_fold(train_dataset, val_dataset, config, save_path):
             best_val_acc = current_acc
             best_val_metrics = {level: val_metrics[level]['accuracy'] for level in val_metrics}
             patience_counter = 0
+            os.makedirs(os.path.dirname(os.path.abspath(save_path)), exist_ok=True)
             torch.save(model.state_dict(), save_path)
         else:
             patience_counter += 1
@@ -152,7 +152,9 @@ def train_model_fold(train_dataset, val_dataset, config, save_path):
                 print(f"Early stopping at epoch {epoch}")
                 break
 
-    model.load_state_dict(torch.load(save_path))
+    if not os.path.exists(save_path):
+        raise RuntimeError(f'No best-model checkpoint was saved: {save_path}')
+    model.load_state_dict(torch.load(save_path, map_location=DEVICE))
     return model, best_val_acc, best_val_metrics
 
 
@@ -164,10 +166,10 @@ def train_model_fold(train_dataset, val_dataset, config, save_path):
 #Level genus: 2063 classes with >= 10 samples
 #Level species: 2212 classes with >= 10 samples
 
-# ==================== 4. 交叉验证 ====================
+# ==================== 4. Cross-validation ====================
 kf = KFold(n_splits=5, shuffle=True, random_state=42)
-fold_results = []   # 存储每折的平均准确率
-fold_level_metrics = []  # 存储每折的各层级准确率
+fold_results = []   # Store the mean accuracy of each fold
+fold_level_metrics = []  # Store the per-level accuracy of each fold
 
 for fold, (train_idx, val_idx) in enumerate(kf.split(full_dataset)):
     print(f"\n========== Fold {fold+1} ==========")
@@ -179,14 +181,16 @@ for fold, (train_idx, val_idx) in enumerate(kf.split(full_dataset)):
     model.train()
 
     fold_save_path = f"/data1/yebin/SnailDist/saved_models/fold_{fold+1}_model.pt"
-    _, val_acc, level_metrics = train_model_fold(train_subset, val_subset, base_config, fold_save_path)
+    model, val_acc, level_metrics = train_model_fold(
+        model, train_subset, val_subset, base_config, fold_save_path
+    )
     fold_results.append(val_acc)
     fold_level_metrics.append(level_metrics)
     print(f"Fold {fold+1} validation accuracy (mean): {val_acc:.4f}")
 
 print("\n========== Cross-Validation Results ==========")
 print(f"Mean accuracy (all levels): {np.mean(fold_results):.4f} ± {np.std(fold_results):.4f}")
-# 计算各层级的平均准确率
+# Compute the average accuracy per level
 levels = ['subclass','order','superfamily','family','genus','species']
 for level in levels:
     level_accs = [metrics[level] for metrics in fold_level_metrics if level in metrics]
@@ -194,24 +198,80 @@ for level in levels:
         print(f"{level}: {np.mean(level_accs):.4f} ± {np.std(level_accs):.4f}")
 
 
+#Mean accuracy (all levels): 0.9873 ± 0.0030
+#subclass: 0.9993 ± 0.0003
+#order: 0.9960 ± 0.0010
+#superfamily: 0.9943 ± 0.0017
+#family: 0.9901 ± 0.0022
+#genus: 0.9870 ± 0.0038
+#species: 0.9569 ± 0.0097
 
 
 
-# ==================== 5. 用全部数据训练最终模型 ====================
-print("\n========== Training final model on full dataset ==========")
-# 这里使用原始的训练函数（内部会再做 90/10 划分）或直接使用 train_model_fold 但将整个数据集作为训练集（无验证）
-# 我们选择使用全部数据训练，不划分验证（或者可以保留一部分用于早停，但最终模型应尽可能利用所有数据）
-# 为了早停，我们可以仍做 90/10 划分，但最终保存的模型是验证集最好的那一版。
+
+# ==================== 5. Train the final model on the full training data ====================
+print("\\n========== Training final model on full dataset ==========")
+
+# The final model must be re-initialized from the original pretrained weights and cannot reuse the model trained in any cross-validation fold.
 final_model = CurriculumDMGHANmae(base_config, curriculum_stage=2).to(DEVICE)
-final_model.load_state_dict(torch.load(PRETRAINED_MODEL, map_location=DEVICE), strict=True)
-final_model.train()
+final_model.load_state_dict(
+    torch.load(PRETRAINED_MODEL, map_location=DEVICE),
+    strict=True
+)
 
-# 使用全部数据作为训练，但留出一小部分用于早停（例如 5%）
+# Fixed random split: 95% for gradient training, 5% for early stopping and model selection.
+# Note: this 5% is not an independent test set, and its accuracy cannot be used as the final independent generalization performance.
 train_size = int(0.95 * len(full_dataset))
 val_size = len(full_dataset) - train_size
-final_train, final_val = torch.utils.data.random_split(full_dataset, [train_size, val_size],
-                                                       generator=torch.Generator().manual_seed(42))
+if train_size == 0 or val_size == 0:
+    raise ValueError(
+        f"Dataset too small for a 95/5 split: n={len(full_dataset)}, "
+        f"train={train_size}, val={val_size}"
+    )
 
-final_model, best_acc, best_metrics = train_model_fold(final_train, final_val, base_config, FINAL_MODEL_SAVE_PATH)
-print(f"Final model validation accuracy (mean): {best_acc:.4f}")
+final_train, final_val = torch.utils.data.random_split(
+    full_dataset,
+    [train_size, val_size],
+    generator=torch.Generator().manual_seed(42)
+)
 
+# Save the split indices to ensure the final training/early-stopping split is reproducible and auditable.
+split_dir = os.path.dirname(os.path.abspath(FINAL_MODEL_SAVE_PATH))
+os.makedirs(split_dir, exist_ok=True)
+final_split_path = os.path.join(split_dir, "final_95_5_split_indices.pt")
+torch.save(
+    {
+        "train_indices": final_train.indices,
+        "validation_indices": final_val.indices,
+        "random_seed": 42,
+        "train_fraction": 0.95,
+        "validation_fraction": 0.05,
+        "n_total": len(full_dataset),
+    },
+    final_split_path
+)
+print(f"Final training samples: {len(final_train)}")
+print(f"Final early-stopping samples: {len(final_val)}")
+print(f"Saved final split indices: {final_split_path}")
+
+# Explicitly pass in final_model to ensure the optimizer, training, validation, and best-weight restoration all apply to this model.
+final_model, best_acc, best_metrics = train_model_fold(
+    final_model,
+    final_train,
+    final_val,
+    base_config,
+    FINAL_MODEL_SAVE_PATH
+)
+print(f"Final model early-stopping validation accuracy (mean): {best_acc:.4f}")
+print("Final model best validation per-level accuracy:")
+for level, acc in best_metrics.items():
+    print(f"  {level}: {acc:.4f}")
+print(f"Final model checkpoint saved to: {FINAL_MODEL_SAVE_PATH}")
+
+# Final model early-stopping validation accuracy (mean): 0.9877
+# subclass: 0.9994
+#  order: 0.9966
+#  superfamily: 0.9939
+#  family: 0.9910
+#  genus: 0.9901
+#  species: 0.9549
