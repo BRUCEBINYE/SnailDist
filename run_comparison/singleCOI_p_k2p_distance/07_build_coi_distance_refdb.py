@@ -40,13 +40,13 @@ def k2p_distance(seq1: str, seq2: str) -> float:
         else:
             transversions += 1
     if valid == 0:
-        return 1.0
+        return np.nan
     p = transitions / valid
     q = transversions / valid
     if 1 - 2*p - q <= 0 or 1 - 2*q <= 0:
-        return 1.0
+        return np.nan
     d = -0.5 * np.log(1 - 2*p - q) - 0.25 * np.log(1 - 2*q)
-    return max(0.0, d)
+    return d
 
 # ==================== 辅助函数 ====================
 def compute_pairwise_distances(sequences, dist_func, max_pairs=None):
