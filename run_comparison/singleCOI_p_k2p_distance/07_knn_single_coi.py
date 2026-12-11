@@ -1,9 +1,4 @@
-
-
 #!/usr/bin/env python3
-
-#!/usr/bin/env python3
-# hierarchical_coi_knn_parallel.py
 
 import numpy as np
 import pickle
@@ -227,13 +222,13 @@ if __name__ == '__main__':
 # --workers 16
 
 
-# python 07_knn_single_coi.py \
-# --reference /data1/yebin/SnailDist/data_comparison/k2p_reference.pkl \
-# --query /data1/yebin/0.2_Species/SnailBaLLsp-v1.0/data/Case_Study_Gastropoda/Seq_Labels_COI_df_SEQUENCE.txt \
-# --output /data1/yebin/SnailDist/k2p_assign_results.csv  \
-# --k 10  \
-# --confidence_thresh 1.0 \
-# --metric k2p \
-# --workers 16
+#python 07_knn_single_coi.py \
+ #--reference /data1/yebin/SnailDist_v1/data_comparison/NEW_onlyCOI_k2p_reference.pkl \
+ #--query /data1/yebin/SnailBaLLsp-v1.0/data/Case_Study_Gastropoda/Seq_Labels_COI_df_SEQUENCE.txt \
+ #--output /data1/yebin/SnailDist_v1/run_comparison/singleCOI_p_k2p_distance/NEW_only_COI_k2p_assign_results.csv  \
+ #--k 10  \
+ #--confidence_thresh 1.0 \
+ #--metric k2p \
+ #--workers 16
 
 
