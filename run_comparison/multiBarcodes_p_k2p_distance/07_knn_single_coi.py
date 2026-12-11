@@ -1,9 +1,4 @@
-
-
 #!/usr/bin/env python3
-
-#!/usr/bin/env python3
-# hierarchical_coi_knn_parallel.py
 
 import numpy as np
 import pickle
