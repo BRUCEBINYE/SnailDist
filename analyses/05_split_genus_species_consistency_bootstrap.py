@@ -1,251 +1,337 @@
 
-"""
-计算属内样本的最近邻物种一致性比例（bootstrap 重采样取平均）。
-比较候选拆分属与同科内随机选择的对照属（加权随机，偏向样本数接近）。
-对不同随机种子重复分析，评估结果稳定性。
-"""
+#!/usr/bin/env python3
 
+
+
+import argparse
+import json
 import pickle
+import random
+import warnings
+from collections import Counter, defaultdict
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-import random
-from collections import defaultdict, Counter
-from sklearn.preprocessing import normalize
 from scipy.spatial.distance import cdist
 from scipy.stats import wilcoxon
-import matplotlib.pyplot as plt
 
-# ==================== 配置 ====================
-REF_DB_PATH = "/data1/yebin/SnailDist/data/reference_db_final_with_optimized.pkl"
-# 候选拆分属列表（ID 或名称），需要用户提供
-
-#CANDIDATE_GENUS_IDS = [2307, 2437, 2581, 2039, 2461, 2601]  # 示例，请替换为实际 ID
-cd_genus_df = pd.read_csv("/data1/yebin/SnailDist/analyses/adaptive_split_candidates_genus_P99.csv")
-CANDIDATE_GENUS_IDS = cd_genus_df['child_id'].values
-
-SEED_LIST = [42, 123, 456, 789, 101112]   # 5个不同的随机种子
-N_BOOTSTRAP = 5          # 自助法重采样次数（用于一致性估计，可选）
-BOOTSTRAP_FRACTION = 1.0
-VERBOSE = True
+REF_DB_PATH = '/data1/yebin/SnailDist_v1/data/reference_db_final_with_optimized_MULTIBARCODES.pkl'
+CANDIDATE_CSV = '/data1/yebin/SnailDist_v1/analyses/adaptive_split_candidates_genus_P99.csv'
+OUTPUT_DIR = '/data1/yebin/SnailDist_v1/analyses/split_consistency_revised'
+SEED_LIST = [42, 123, 456, 789, 101112]
+PREFIX = 'POSSI_Split_BOOTSTRAP_genus_nn_consistency'
 
 
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--reference_db', default=REF_DB_PATH)
+    p.add_argument('--candidate_csv', default=CANDIDATE_CSV, help='CSV with child_id column (all P99 candidates)')
+    p.add_argument('--output_dir', default=OUTPUT_DIR)
+    p.add_argument('--sample_metadata', help='CSV: row_index (0-based DB row), source_id (original specimen/record ID); optional is_original (0/1). Must cover every DB row. With is_original, only original rows are eligible; otherwise use one representative per source.')
+    p.add_argument('--allow_unverified_sources', action='store_true', help='Explicitly allow row-level analysis if provenance is unavailable. Cannot exclude nonidentical augmentations of the same source. Not recommended for final inference.')
+    p.add_argument('--seeds', type=int, nargs='+', default=SEED_LIST)
+    p.add_argument('--n_bootstrap', type=int, default=1000, help='Resamples of fixed binary NN indicators; 0 disables descriptive bootstrap')
+    p.add_argument('--bootstrap_seed', type=int, default=20261209)
+    p.add_argument('--block_size', type=int, default=512, help='Rows per pairwise cosine distance block')
+    p.add_argument('--tie_atol', type=float, default=1e-12, help='Absolute distance tolerance for nearest-neighbor ties; first DB row chosen')
+    p.add_argument('--family_permutations', type=int, default=9999, help='Family-block sign-flip sensitivity test draws (0 disables)')
+    p.add_argument('--no_plots', action='store_true')
+    a = p.parse_args()
+    if a.n_bootstrap < 0 or a.block_size < 1 or a.tie_atol < 0 or a.family_permutations < 0:
+        p.error('Invalid bootstrap, block_size, tie_atol or permutation setting')
+    if any(s < 0 for s in a.seeds + [a.bootstrap_seed]) or len(set(a.seeds)) != len(a.seeds):
+        p.error('Seeds must be nonnegative and outer seeds unique')
+    if not a.sample_metadata and not a.allow_unverified_sources:
+        p.error('Source provenance is absent: provide --sample_metadata or explicitly use --allow_unverified_sources for a provisional row-level analysis.')
+    if a.sample_metadata and a.allow_unverified_sources:
+        p.error('Use --sample_metadata OR --allow_unverified_sources, not both')
+    return a
 
-# ==================== 加载数据 ====================
-with open(REF_DB_PATH, 'rb') as f:
-    ref_db = pickle.load(f)
 
-genus_features = ref_db['training_features']['genus']['features']
-genus_labels = ref_db['training_features']['genus']['labels']
-species_labels = ref_db['training_features']['species']['labels']
-family_labels = ref_db['training_features']['family']['labels']
+def label_array(x, name):
+    x = np.asarray(x).reshape(-1)
+    v = pd.to_numeric(pd.Series(x), errors='coerce').to_numpy(dtype=float)
+    valid = np.isfinite(v) & (v >= 0) & (v == np.floor(v)) & (v < 2**53)
+    # Unknown/NA/-1 and other invalid labels are not biological species.
+    out = np.full(len(v), -1, dtype=np.int64)
+    out[valid] = v[valid].astype(np.int64)
+    return out
 
-# 构建 genus -> indices 映射
-genus_to_indices = defaultdict(list)
-for i, gid in enumerate(genus_labels):
-    if gid != -1:
-        genus_to_indices[gid].append(i)
 
-# 构建 genus -> family 映射
-genus_to_family = {}
-for gid, fid in zip(genus_labels, family_labels):
-    if gid != -1 and fid != -1:
-        genus_to_family.setdefault(gid, []).append(fid)
-genus_family_map = {gid: Counter(flist).most_common(1)[0][0] for gid, flist in genus_to_family.items()}
+def read_data(path):
+    with open(path, 'rb') as f:
+        db = pickle.load(f)
+    tf = db['training_features']
+    X = np.asarray(tf['genus']['features'])
+    g, s, f = [label_array(tf[k]['labels'], k) for k in ('genus', 'species', 'family')]
+    if X.ndim != 2 or X.shape[1] == 0 or not (len(X) == len(g) == len(s) == len(f)):
+        raise ValueError('Genus features and genus/species/family labels must share DB row order and length')
+    return X, g, s, f, db.get('class_names', {}).get('genus', {})
 
-genus_name_map = ref_db['class_names']['genus']
-genus_to_samples = genus_to_indices
-genus_to_species_set = defaultdict(set)
-for i, (gid, spid) in enumerate(zip(genus_labels, species_labels)):
-    if gid != -1 and spid != -1:
-        genus_to_species_set[gid].add(spid)
 
-# ==================== 辅助函数 ====================
-def compute_nn_species_consistency_bootstrap(features, species_labels_per_sample, 
-                                              n_bootstrap=N_BOOTSTRAP, fraction=BOOTSTRAP_FRACTION, seed=42):
-    n_samples = len(features)
-    if n_samples < 2:
-        return np.nan, np.nan
-    features_norm = normalize(features, norm='l2')
-    rng = np.random.RandomState(seed)
-    consistencies = []
-    for _ in range(n_bootstrap):
-        sample_size = int(n_samples * fraction)
-        indices = rng.choice(n_samples, size=sample_size, replace=True)
-        if len(np.unique(indices)) < 2:
-            continue
-        feat_sub = features_norm[indices]
-        sp_sub = np.array(species_labels_per_sample)[indices]
-        dist_matrix = cdist(feat_sub, feat_sub, metric='cosine')
-        np.fill_diagonal(dist_matrix, np.inf)
-        nearest_idx = np.argmin(dist_matrix, axis=1)
-        same_species = (sp_sub == sp_sub[nearest_idx])
-        consistencies.append(np.mean(same_species))
-    if not consistencies:
-        return np.nan, np.nan
-    return np.mean(consistencies), np.std(consistencies)
+def read_candidates(path):
+    df = pd.read_csv(path)
+    ids = label_array(df['child_id'], 'child_id')
+    if (ids < 0).any():
+        raise ValueError('Candidate child_id contains missing or non-integer IDs')
+    return sorted(set(map(int, ids)))
 
-def weighted_random_control_genus(cand_gid, cand_n_samples, cand_n_species, seed=None):
-    """从同科内所有符合条件的属中，按样本数差异加权随机选择（差异越小权重越大）"""
-    family_id = genus_family_map.get(cand_gid)
-    if family_id is None:
-        return None
-    same_family = [g for g, f in genus_family_map.items() if f == family_id and g != cand_gid]
-    if not same_family:
-        return None
-    candidates = []
-    for g in same_family:
-        n_samp = len(genus_to_samples.get(g, []))
-        n_sp = len(genus_to_species_set.get(g, []))
-        if n_samp >= 2 and n_sp >= 1:
-            candidates.append((g, n_samp, n_sp))
-    if not candidates:
-        return None
-    cand_n_samp = cand_n_samples
-    # 计算样本数差异（相对差异）
-    diffs = [abs(n_samp - cand_n_samp) / max(cand_n_samp, 1) for (_, n_samp, _) in candidates]
-    # 权重 = 1/(diff + epsilon)，差异越小权重越大
-    weights = [1.0 / (d + 0.01) for d in diffs]
-    total = sum(weights)
-    probs = [w / total for w in weights]
+
+def representative_mask(path, X, g, s, f, eligible):
+    """One source per original biological record, globally. Conflicting known
+    genus/species/family IDs within a source are excluded rather than guessed.
+    If original flags exist, never use augmentation-only groups.
+    """
+    n = len(g)
+    if path:
+        meta = pd.read_csv(path, dtype={'source_id': 'string'})
+        if not {'row_index', 'source_id'} <= set(meta.columns):
+            raise ValueError('Metadata requires row_index and source_id')
+        idx = label_array(meta['row_index'], 'row_index')
+        if len(idx) != n or not np.array_equal(np.sort(idx), np.arange(n)):
+            raise ValueError('Metadata must contain every 0-based DB row_index exactly once')
+        meta = meta.assign(row_index=idx).sort_values('row_index').reset_index(drop=True)
+        source = meta['source_id'].str.strip()
+        if source.isna().any() or source.isin(['', '-1', 'NA', 'None', 'nan']).any():
+            raise ValueError('Every row requires a valid source_id; do not infer unknown sources')
+        original = None
+        if 'is_original' in meta:
+            v = meta['is_original'].astype(str).str.strip().str.lower()
+            if not v.isin(['1','0','true','false','1.0','0.0']).all():
+                raise ValueError('is_original must be boolean or 0/1')
+            original = v.isin(['1','true','1.0']).to_numpy()
+        selected = np.zeros(n, dtype=bool)
+        conflicts = no_original = no_eligible = 0
+        for inds in meta.groupby(source, sort=False).indices.values():
+            inds = np.asarray(inds, dtype=int)
+            if any(len(np.unique(y[inds][y[inds] >= 0])) > 1 for y in (g,s,f)):
+                conflicts += 1
+                continue
+            if original is not None:
+                inds = inds[original[inds]]
+                if not len(inds):
+                    no_original += 1
+                    continue
+            inds = inds[eligible[inds]]
+            if not len(inds):
+                no_eligible += 1
+                continue
+            selected[inds[0]] = True
+        return selected, {'provenance_mode': 'original_only_one_per_source' if original is not None else 'one_representative_per_source', 'n_sources': int(source.nunique()), 'conflicting_source_groups_excluded': conflicts, 'source_groups_without_original': no_original, 'source_groups_without_eligible_row': no_eligible}
+    # Exact duplicate genus embeddings with identical known labels are collapsed
+    # as a conservative fallback. Distinct sources with identical embeddings may
+    # also be collapsed; different augmentations cannot be identified this way.
+    warnings.warn('UNVERIFIED SOURCE PROVENANCE: exact same-label feature duplicates collapsed; other same-source records may remain. Results are provisional.', RuntimeWarning)
+    selected = np.zeros(n, dtype=bool)
+    seen = set()
+    for i in np.flatnonzero(eligible):
+        row = np.ascontiguousarray(X[i]).copy()
+        row[row == 0] = 0  # normalize signed zero for exact-byte comparisons
+        key = (int(g[i]), int(s[i]), row.tobytes())
+        if key not in seen:
+            selected[i] = True
+            seen.add(key)
+    return selected, {'provenance_mode': 'unverified_row_level_exact_duplicates_collapsed', 'n_sources': None}
+
+
+def nearest_indicators(features, labels, block_size=512, tie_atol=1e-12):
+    """Input: eligible unique-source records in DB row order. Exclude diagonal.
+    Ties within absolute tolerance: choose first DB row; track tie diagnostics.
+    Return one binary indicator per row. Never resample the feature matrix.
+    """
+    X = np.asarray(features, dtype=np.float64)
+    y = np.asarray(labels)
+    n = len(y)
+    if n < 2 or len(X) != n or (y < 0).any():
+        raise ValueError('NN requires >=2 records and no missing species labels')
+    if not np.isfinite(X).all() or (np.linalg.norm(X, axis=1) <= 0).any():
+        raise ValueError('Nonfinite or zero feature vector in eligible records')
+    nn = np.empty(n, dtype=np.int64)
+    tied = cross_tie = 0
+    for lo in range(0, n, block_size):
+        hi = min(lo + block_size, n)
+        D = cdist(X[lo:hi], X, metric='cosine')
+        rows = np.arange(hi-lo)
+        D[rows, np.arange(lo, hi)] = np.inf
+        minima = D.min(axis=1)
+        if not np.isfinite(minima).all():
+            raise ValueError('No finite non-self neighbor')
+        mask = D <= minima[:,None] + tie_atol
+        near = mask.argmax(axis=1)
+        nn[lo:hi] = near
+        tied += int((mask.sum(axis=1)>1).sum())
+        cross_tie += int((np.any(mask & (y[None,:] != y[near,None]), axis=1)).sum())
+    return (y == y[nn]).astype(np.uint8), tied, cross_tie
+
+
+def bootstrap_indicators(indicators, n_bootstrap, seed):
+    """Equivalent to sampling binary indicators with replacement. Binomial
+    avoids allocating n_bootstrap x n_samples. Descriptive fixed-graph SD only;
+    not a CI for independent biological samples or a new reference database.
+    """
+    n = len(indicators)
+    mean = float(np.mean(indicators))
+    if not n_bootstrap:
+        return mean, np.nan, np.nan
+    rng = np.random.default_rng(seed)
+    draws = rng.binomial(n, mean, size=n_bootstrap)/n
+    return mean, float(draws.mean()), float(draws.std(ddof=1 if n_bootstrap>1 else 0))
+
+
+def weighted_match(candidate_ids, pools, info, seed):
+    """Random candidate order within each family; controls without replacement.
+    All candidates in a family share its eligible control pool. If controls are
+    scarce, random candidate ordering selects a subset. No reuse within seed.
+    """
     rng = random.Random(seed)
-    chosen_idx = rng.choices(range(len(candidates)), weights=probs, k=1)[0]
-    return candidates[chosen_idx][0]
+    groups = defaultdict(list)
+    for gid in candidate_ids:
+        groups[info[gid]['family_id']].append(gid)
+    matches, unmatched = [], []
+    for fid in sorted(groups):
+        cands = sorted(groups[fid]); rng.shuffle(cands)
+        available = sorted(pools.get(fid, []))
+        for gid in cands:
+            if not available:
+                unmatched.append(gid)
+                continue
+            n = info[gid]['n_samples']
+            weights = [1/(abs(info[h]['n_samples']-n)/n + 0.01) for h in available]
+            pos = rng.choices(range(len(available)), weights=weights, k=1)[0]
+            chosen = available.pop(pos)
+            matches.append((gid,chosen,weights[pos]/sum(weights)))
+    return sorted(matches), sorted(unmatched)
 
 
+def family_signflip(diffs, families, n_draws, seed):
+    """Exploratory one-sided family-block sign-flip sensitivity analysis.
+    Equal weight per family; assumes symmetric family-level differences.
+    """
+    if not n_draws:
+        return np.nan
+    arr = pd.DataFrame({'family':families,'d':diffs}).groupby('family')['d'].mean().to_numpy()
+    m = len(arr)
+    if m < 2:
+        return np.nan
+    obs = arr.sum()
+    if m <= 15:
+        codes = np.arange(2**m, dtype=np.uint32)[:,None]
+        signs = 2*((codes >> np.arange(m,dtype=np.uint32)) & 1).astype(np.int8)-1
+        return float(np.mean(signs @ arr <= obs + 1e-12))
+    rng = np.random.default_rng(seed)
+    count = 0
+    for lo in range(0,n_draws,512):
+        size=min(512,n_draws-lo)
+        signs=rng.integers(0,2,size=(size,m),dtype=np.int8)*2-1
+        count += int(np.sum(signs @ arr <= obs+1e-12))
+    return (count+1)/(n_draws+1)
 
 
-# ==================== 多种子循环分析 ====================
-all_seed_results = []
-
-for outer_seed in SEED_LIST:
-    print(f"\n{'='*50}\nRunning with seed = {outer_seed}\n{'='*50}")
-    random.seed(outer_seed)
-    np.random.seed(outer_seed)
-    
-    results = []
-    for cand_gid in CANDIDATE_GENUS_IDS:
-        print(f"\nProcessing candidate: {cand_gid} ({genus_name_map.get(cand_gid, 'Unknown')})")
-        cand_indices = genus_to_samples.get(cand_gid, [])
-        if len(cand_indices) < 2:
-            print(f"  Skip: only {len(cand_indices)} samples")
-            continue
-        cand_features = genus_features[cand_indices]
-        cand_species = species_labels[cand_indices]
-        cand_n_species = len(set(cand_species))
-        if cand_n_species < 1:
-            print(f"  Skip: no species diversity")
-            continue
-        # 计算候选属的 bootstrap 一致性（使用外种子衍生子种子）
-        cand_cons_mean, cand_cons_std = compute_nn_species_consistency_bootstrap(
-            cand_features, cand_species, seed=outer_seed+hash(cand_gid)%10000)
-        if np.isnan(cand_cons_mean):
-            print(f"  Bootstrap failed for candidate")
-            continue
-        
-        # 加权随机选择对照属（使用当前种子）
-        control_gid = weighted_random_control_genus(cand_gid, len(cand_indices), cand_n_species, seed=outer_seed)
-        if control_gid is None:
-            print(f"  No suitable control found")
-            continue
-        control_indices = genus_to_samples.get(control_gid, [])
-        if len(control_indices) < 2:
-            print(f"  Control genus {control_gid} has too few samples")
-            continue
-        control_features = genus_features[control_indices]
-        control_species = species_labels[control_indices]
-        control_cons_mean, control_cons_std = compute_nn_species_consistency_bootstrap(
-            control_features, control_species, seed=outer_seed+hash(control_gid)%10000)
-        if np.isnan(control_cons_mean):
-            print(f"  Bootstrap failed for control")
-            continue
-        
-        results.append({
-            'genus_id': cand_gid,
-            'genus_name': genus_name_map.get(cand_gid, 'Unknown'),
-            'n_samples_cand': len(cand_indices),
-            'n_species_cand': cand_n_species,
-            'consistency_cand_mean': cand_cons_mean,
-            'consistency_cand_std': cand_cons_std,
-            'control_id': control_gid,
-            'control_name': genus_name_map.get(control_gid, 'Unknown'),
-            'control_n_samples': len(control_indices),
-            'control_n_species': len(set(control_species)),
-            'consistency_ctrl_mean': control_cons_mean,
-            'consistency_ctrl_std': control_cons_std,
-        })
-    
-    if len(results) >= 2:
-        df = pd.DataFrame(results)
-        cand_means = df['consistency_cand_mean'].values
-        ctrl_means = df['consistency_ctrl_mean'].values
-        # 配对 Wilcoxon 检验（候选 < 对照）
-        w_stat, p_val = wilcoxon(cand_means, ctrl_means, alternative='less')
-        median_cand = np.median(cand_means)
-        median_ctrl = np.median(ctrl_means)
-        print(f"\nWilcoxon test: W={w_stat}, p={p_val:.4f}")
-        print(f"Median candidate consistency = {median_cand:.4f}, control = {median_ctrl:.4f}")
-        print(f"Difference (cand - control) = {median_cand - median_ctrl:.4f}")
-        all_seed_results.append({
-            'seed': outer_seed,
-            'p_value': p_val,
-            'median_cand': median_cand,
-            'median_ctrl': median_ctrl,
-            'diff': median_cand - median_ctrl,
-            'significant': p_val < 0.05
-        })
-        # 保存当前种子的详细结果
-        df.to_csv(f"/data1/yebin/SnailDist/analyses/POSSI_Split_BOOTSTRAP_genus_nn_consistency_seed_{outer_seed}.csv", index=False)
-    else:
-        print(f"  Not enough valid pairs for seed {outer_seed}")
+def plot_results(combined, seeds, out):
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    if combined.empty:
+        return
+    # Pooled per-seed matches are descriptive, not independent observations.
+    fig, ax = plt.subplots(figsize=(5,5))
+    ax.boxplot([combined.consistency_cand_mean,combined.consistency_ctrl_mean], labels=['Candidate','Control'])
+    ax.set_ylabel('NN species consistency'); ax.set_ylim(-.03,1.03)
+    ax.set_title('All seed-specific pairs (descriptive)')
+    fig.tight_layout(); fig.savefig(out/f'{PREFIX}_boxplot.png',dpi=300); plt.close(fig)
+    cols=min(3,len(seeds)); rows=(len(seeds)+cols-1)//cols
+    fig, axes = plt.subplots(rows,cols,figsize=(4*cols,4*rows),squeeze=False)
+    for ax, seed in zip(axes.flat,seeds):
+        d=combined[combined.seed==seed]
+        ax.scatter(d.consistency_ctrl_mean,d.consistency_cand_mean,alpha=.65,s=16)
+        ax.plot([0,1],[0,1],'k--',lw=1); ax.set(xlim=(-.03,1.03),ylim=(-.03,1.03),title=f'Seed {seed} (n={len(d)})',xlabel='Control consistency',ylabel='Candidate consistency')
+    for ax in list(axes.flat)[len(seeds):]: ax.set_visible(False)
+    fig.tight_layout(); fig.savefig(out/f'{PREFIX}_multiseed_facet.png',dpi=300); plt.close(fig)
 
 
+def main():
+    a=parse_args()
+    out=Path(a.output_dir); out.mkdir(parents=True,exist_ok=True)
+    X,g,s,f,names=read_data(a.reference_db)
+    cands=read_candidates(a.candidate_csv); candset=set(cands)
+    finite=np.isfinite(X).all(axis=1)
+    nonzero=np.any(X!=0,axis=1)
+    eligible=(g>=0)&(s>=0)&finite&nonzero
+    selected, provenance=representative_mask(a.sample_metadata,X,g,s,f,eligible)
+    # Preserve original majority family mapping across known genus/family labels,
+    # but report conflicts; exclude ties instead of arbitrarily choosing a family.
+    family_counts=defaultdict(Counter)
+    raw_indices=defaultdict(list); by_genus=defaultdict(list)
+    for i in np.flatnonzero(g>=0):
+        gid=int(g[i]); raw_indices[gid].append(i)
+        if f[i]>=0: family_counts[gid][int(f[i])]+=1
+        if selected[i]: by_genus[gid].append(i)
+    # Determine genus eligibility using the SAME records used for NN and weights.
+    info={}; audit=[]; pools=defaultdict(list)
+    for gid in sorted(set(raw_indices)|candset):
+        raw=np.asarray(raw_indices.get(gid,[]),dtype=int)
+        inds=np.asarray(by_genus.get(gid,[]),dtype=int)
+        counts=family_counts[gid].most_common()
+        fid=counts[0][0] if counts and (len(counts)==1 or counts[0][1]>counts[1][1]) else None
+        nsp=len(np.unique(s[inds])); reason='eligible'
+        if fid is None: reason='no_unique_family_mapping'
+        elif len(inds)<2: reason='fewer_than_two_eligible_records'
+        elif nsp<2: reason='fewer_than_two_labeled_species'
+        entry={'genus_id':gid,'genus_name':names.get(gid,names.get(str(gid),'Unknown')),'family_id':fid,'is_candidate':gid in candset,'n_raw_records':len(raw),'n_missing_species':int((s[raw]<0).sum()),'n_invalid_features':int((~(finite[raw]&nonzero[raw])).sum()),'n_eligible_before_source_filter':int(eligible[raw].sum()),'n_samples':len(inds),'n_species':nsp,'n_family_labels':len(counts),'n_singleton_species':int(sum(v==1 for v in Counter(s[inds]).values())),'eligibility':reason}
+        audit.append(entry)
+        if reason!='eligible': continue
+        info[gid]={**entry,'indices':inds}
+        if gid not in candset: pools[fid].append(gid)
+    pd.DataFrame(audit).to_csv(out/'genus_eligibility.csv',index=False)
+    valid_cands=[gid for gid in cands if gid in info and pools.get(info[gid]['family_id'])]
+    # Only compute NN for genera that can participate in a match; cache once.
+    relevant=set(valid_cands)
+    for gid in valid_cands: relevant.update(pools[info[gid]['family_id']])
+    stats={}
+    for gid in sorted(relevant):
+        inds=info[gid]['indices']
+        binary,ties,cross=nearest_indicators(X[inds],s[inds],a.block_size,a.tie_atol)
+        point,bmean,sd=bootstrap_indicators(binary,a.n_bootstrap,np.random.SeedSequence([a.bootstrap_seed,gid]))
+        stats[gid]={'consistency':point,'bootstrap_mean':bmean,'bootstrap_sd':sd,'n_nn_ties':ties,'n_cross_species_nn_ties':cross}
+    stat_cols=['genus_id','genus_name','family_id','is_candidate','n_samples','n_species','consistency','bootstrap_mean','bootstrap_sd','n_nn_ties','n_cross_species_nn_ties']
+    pd.DataFrame([{k:v for k,v in {**info[gid],**v}.items() if k in stat_cols} for gid,v in stats.items()],columns=stat_cols).to_csv(out/'genus_consistency.csv',index=False)
+    allpairs=[]; summaries=[]; unmatched_rows=[]
+    pair_cols=['seed','genus_id','genus_name','family_id','n_samples_cand','n_species_cand','consistency_cand_mean','consistency_cand_std','control_id','control_name','control_n_samples','control_n_species','consistency_ctrl_mean','consistency_ctrl_std','bootstrap_cand_mean','bootstrap_ctrl_mean','difference','relative_sample_size_difference','control_selection_probability','cand_nn_ties','ctrl_nn_ties','cand_cross_species_nn_ties','ctrl_cross_species_nn_ties']
+    for seed in a.seeds:
+        matches,unmatched=weighted_match(valid_cands,pools,info,seed)
+        for gid in cands:
+            if gid not in valid_cands or gid in unmatched:
+                reason=next((e['eligibility'] for e in audit if e['genus_id']==gid),'missing') if gid not in info else ('no_eligible_control' if gid not in valid_cands else 'controls_exhausted_within_seed')
+                unmatched_rows.append({'seed':seed,'genus_id':gid,'reason':reason})
+        rows=[]
+        for gid,h,prob in matches:
+            i,j=info[gid],info[h]; u,v=stats[gid],stats[h]
+            rows.append(dict(seed=seed,genus_id=gid,genus_name=i['genus_name'],family_id=i['family_id'],n_samples_cand=i['n_samples'],n_species_cand=i['n_species'],consistency_cand_mean=u['consistency'],consistency_cand_std=u['bootstrap_sd'],control_id=h,control_name=j['genus_name'],control_n_samples=j['n_samples'],control_n_species=j['n_species'],consistency_ctrl_mean=v['consistency'],consistency_ctrl_std=v['bootstrap_sd'],bootstrap_cand_mean=u['bootstrap_mean'],bootstrap_ctrl_mean=v['bootstrap_mean'],difference=u['consistency']-v['consistency'],relative_sample_size_difference=abs(j['n_samples']-i['n_samples'])/i['n_samples'],control_selection_probability=prob,cand_nn_ties=u['n_nn_ties'],ctrl_nn_ties=v['n_nn_ties'],cand_cross_species_nn_ties=u['n_cross_species_nn_ties'],ctrl_cross_species_nn_ties=v['n_cross_species_nn_ties']))
+        df=pd.DataFrame(rows,columns=pair_cols)
+        df.to_csv(out/f'{PREFIX}_seed_{seed}.csv',index=False); allpairs.append(df)
+        d=df.difference.to_numpy(dtype=float); n=len(d)
+        w=p=np.nan; status='insufficient_pairs'
+        if n>=2:
+            if np.all(d==0): w,p,status=0.,1.,'all_tied'
+            else:
+                test=wilcoxon(d,alternative='less',zero_method='wilcox'); w,p,status=float(test.statistic),float(test.pvalue),'ok'
+        mc=float(df.consistency_cand_mean.median()) if n else np.nan
+        mt=float(df.consistency_ctrl_mean.median()) if n else np.nan
+        fp=family_signflip(d,df.family_id,a.family_permutations,seed) if n else np.nan
+        summaries.append(dict(seed=seed,n_pairs=n,n_families=df.family_id.nunique(),n_unmatched_candidates=len(cands)-n,w_stat=w,p_value=p,test_status=status,median_cand=mc,median_ctrl=mt,diff=mc-mt,median_paired_difference=float(np.median(d)) if n else np.nan,mean_paired_difference=float(np.mean(d)) if n else np.nan,n_cand_lower=int((d<0).sum()),n_equal=int((d==0).sum()),n_cand_higher=int((d>0).sum()),significant=bool(p<.05) if np.isfinite(p) else None,family_signflip_p=fp))
+        print(f'Seed {seed}: pairs={n}, Wilcoxon p={p:.6g}, family-block sensitivity p={fp:.6g}',flush=True)
+    combined=pd.concat(allpairs,ignore_index=True)
+    summary=pd.DataFrame(summaries)
+    combined.to_csv(out/f'{PREFIX}_all_seeds.csv',index=False)
+    summary.to_csv(out/f'{PREFIX}_summary.csv',index=False)
+    pd.DataFrame(unmatched_rows,columns=['seed','genus_id','reason']).to_csv(out/'unmatched_candidates.csv',index=False)
+    config={**vars(a),**provenance,'n_raw_rows':len(g),'n_missing_species_rows':int((s<0).sum()),'n_eligible_before_source_filter':int(eligible.sum()),'n_selected_rows':int(selected.sum()),'n_candidates':len(cands),'n_candidates_with_eligible_controls':len(valid_cands),'n_testable_seeds':int(summary.p_value.notna().sum()),'n_significant_seeds':int((summary.p_value<.05).sum()),'point_estimate':'full fixed eligible reference set; legacy consistency_*_mean columns hold exact means; bootstrap means/SD separate','matching':'without replacement within each seed; random candidate order within family; weights inverse relative size difference plus 0.01','ties':'first eligible DB row among ties within tie_atol','inference':'Wilcoxon group-level, seeds not independent; family sign-flip exploratory sensitivity; bootstrap SD descriptive only'}
+    (out/'analysis_config.json').write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding='utf-8')
+    if not a.no_plots: plot_results(combined,a.seeds,out)
+    print(summary.to_string(index=False)); print(f'Output: {out}')
+    if not a.sample_metadata: print('WARNING: provisional row-level results; source independence not verified.')
 
-# ==================== 汇总所有种子的结果 ====================
-if all_seed_results:
-    summary_df = pd.DataFrame(all_seed_results)
-    print("\n" + "="*60)
-    print("SUMMARY ACROSS SEEDS")
-    print("="*60)
-    print(summary_df.to_string(index=False))
-    print(f"\nProportion of seeds with p < 0.05: {summary_df['significant'].mean():.2%}")
-    print(f"Mean difference (cand - control) across seeds: {summary_df['diff'].mean():.4f} ± {summary_df['diff'].std():.4f}")
-    # 可视化：箱线图展示各种子下候选与对照的一致性分布
-    plt.figure(figsize=(8,5))
-    all_cand = []
-    all_ctrl = []
-    for res in all_seed_results:
-        # 读取该种子保存的CSV并提取所有候选属的均值（或直接汇总中位数？这里为了展示整体分布，需要所有个体值）
-        # 为了简便，我们直接使用之前循环中每个种子的 df 对象，但这里没有保存，所以重新从文件读取
-        df_seed = pd.read_csv(f"/data1/yebin/SnailDist/analyses/POSSI_Split_BOOTSTRAP_genus_nn_consistency_seed_{res['seed']}.csv")
-        all_cand.extend(df_seed['consistency_cand_mean'].tolist())
-        all_ctrl.extend(df_seed['consistency_ctrl_mean'].tolist())
-    data = pd.DataFrame({'Group': ['Candidate']*len(all_cand) + ['Control']*len(all_ctrl),
-                         'Consistency': all_cand + all_ctrl})
-    plt.subplot(1,2,1)
-    data.boxplot(by='Group', grid=False)
-    plt.ylabel('NN consistency (mean)')
-    plt.title('Overall comparison (all seeds combined)')
-    
-    # 配对散点图（按种子分面）
-    plt.subplot(1,2,2)
-    all_dfs = []
-    for res in all_seed_results:
-        df_seed = pd.read_csv(f"/data1/yebin/SnailDist/analyses/POSSI_Split_BOOTSTRAP_genus_nn_consistency_seed_{res['seed']}.csv")
-        df_seed['seed'] = res['seed']
-        all_dfs.append(df_seed)
-    if all_dfs:
-        combined_df = pd.concat(all_dfs, ignore_index=True)
-        import seaborn as sns
-        # 创建分面散点图
-        g = sns.FacetGrid(combined_df, col='seed', col_wrap=3, height=4, sharex=True, sharey=True,
-                      hue='seed', palette='tab10')
-        g.map_dataframe(sns.scatterplot, x='consistency_ctrl_mean', y='consistency_cand_mean', alpha=0.7)
-        # 添加对角线 y=x
-        g.map_dataframe(plt.plot, [0, 1], [0, 1], 'k--', alpha=0.5)
-        g.set_axis_labels('Control genus consistency', 'Candidate genus consistency')
-        g.add_legend()
-        g.fig.suptitle('Nearest-neighbor species consistency (by seed)', y=1.02)
-        plt.savefig('/data1/yebin/SnailDist/analyses/POSSI_Split_BOOTSTRAP_genus_nn_consistency_multiseed_facet.png', dpi=300)
-        plt.show()
-    else:
-        print("No data to plot.")
+
+if __name__=='__main__':
+    main()
