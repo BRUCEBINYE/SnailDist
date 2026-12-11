@@ -2,10 +2,10 @@
 import pandas as pd
 
 # 读取预测文件（CSV格式）
-predict_df = pd.read_csv('/data1/yebin/SnailDist/run_comparison/multiBarcodes_p_k2p_distance/multiBarcodes_k2p_assign_results.csv')
+predict_df = pd.read_csv('/data1/yebin/SnailDist_v1/run_comparison/singleCOI_p_k2p_distance/NEW_multiBarcodes_k2p_assign_results.csv')
 
 # 读取标签文件（TSV格式，注意分隔符为制表符）
-label_df = pd.read_csv('/data1/yebin/0.2_Species/SnailBaLLsp-v1.0/data/Case_Study_Gastropoda/Seq_Labels_COI_df.txt', sep='\t')
+label_df = pd.read_csv('/data1/yebin/SnailBaLLsp-v1.0/data/Case_Study_Gastropoda/Seq_Labels_COI_df.txt', sep='\t')
 
 # 提取需要的列
 predict_sub = predict_df[['query_id', 'level', 'predicted_id']].copy()
