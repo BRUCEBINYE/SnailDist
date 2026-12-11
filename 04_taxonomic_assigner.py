@@ -1,4 +1,3 @@
-
 #!/usr/bin/env python3
 """
 Command-line tool for taxonomic assignment using precomputed embeddings.
@@ -35,9 +34,9 @@ from sklearn.neighbors import NearestNeighbors
 from collections import defaultdict, Counter
 
 
-# ==================== 导入模型和参考数据库路径（可根据需要修改为参数） ====================
-MODEL_PATH = "/data1/yebin/SnailDist/saved_models/contrastive_model_Indp.pt"
-REF_DB_PATH = "/data1/yebin/SnailDist/data/reference_db_final.pkl"
+# ==================== Import model and reference database paths (can be modified to parameters as needed) ====================
+MODEL_PATH = "/data1/yebin/SnailDist_v1/saved_models/contrastive_model_Indp.pt"
+REF_DB_PATH = "/data1/yebin/SnailDist_v1/data/reference_db_final.pkl"
 DEVICE = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
 BASE_CONFIG = {
@@ -54,13 +53,13 @@ BASE_CONFIG = {
     "curriculum_stage": 2,
 }
 
-# ==================== 辅助函数 ====================
+# ==================== Helper functions ====================
 
 def load_test_labels(label_path, class_counts):
-    """加载标签文件，返回标签数组列表"""
+    """Load the label file and return a list of label arrays"""
     if not label_path or not os.path.exists(label_path):
-        # 如果没有提供标签文件，返回全为 -1 的标签数组
-        # 注意：这里需要知道样本数量，但函数无法提前知道，所以会在调用处处理
+        # If no label file is provided, return label arrays filled with -1
+        # Note: the number of samples is needed here, but the function cannot know it in advance, so it will be handled at the call site
         raise FileNotFoundError(f"Label file {label_path} not found.")
     dfl = pd.read_csv(label_path, sep="\t", dtype='str')
     labels = dfl[['subclass', 'order', 'superfamily', 'family', 'genus', 'species']]
@@ -83,7 +82,7 @@ def load_test_labels(label_path, class_counts):
     return label_arrays
 
 def align_test_data_manual(data_dict, modal_shapes):
-    """手动对齐多模态数据，基于 COI 索引"""
+    """Manually align multimodal data based on the COI index"""
     base_index = data_dict['coi']['index']
     num_samples = len(base_index)
     aligned = {}
@@ -105,17 +104,17 @@ def align_test_data_manual(data_dict, modal_shapes):
 
 def load_independent_as_full_data(data_config, class_counts):
     """
-    将输入数据转换为与 full_data 相同的字典格式。
-    如果 label_file 不存在或未提供，则标签数组全为 -1。
+    Convert the input data into the same dictionary format as full_data.
+    If label_file does not exist or is not provided, label arrays are filled with -1.
     """
-    # 处理标签
+    # Process labels
     if data_config.get('label_file') and os.path.exists(data_config['label_file']):
         label_arrays = load_test_labels(data_config['label_file'], class_counts)
     else:
-        # 没有标签文件：先获取样本数（从 COI 嵌入）
+        # No label file: first get the number of samples (from COI embeddings)
         coi_emb = np.load(data_config['coi_emb'])
         n = coi_emb.shape[0]
-        # 创建全 -1 的标签数组
+        # Create label arrays filled with -1
         label_arrays = [np.full(n, -1) for _ in range(6)]
 
     coi_emb = np.load(data_config['coi_emb'])
@@ -125,7 +124,7 @@ def load_independent_as_full_data(data_config, class_counts):
         'coi': {'embeddings': coi_emb, 'index': coi_index},
         'coi_MAE': {'embeddings': coi_MAE_emb, 'index': coi_index}
     }
-    # 其他模态
+    # Other modalities
     for modal in ['rn16s', 'h3', 'rn18s', 'its1', 'its2']:
         emb_key = f"{modal}_emb"
         idx_key = f"{modal}_index"
@@ -158,7 +157,7 @@ def load_independent_as_full_data(data_config, class_counts):
     }
     return full_data
 
-# ==================== TaxonomicAssigner 类（简化版，只保留预测功能） ====================
+# ==================== TaxonomicAssigner class (simplified, only prediction functionality retained) ====================
 
 class TaxonomicAssigner:
     def __init__(self, model, reference_db, device='cuda:0'):
@@ -185,7 +184,7 @@ class TaxonomicAssigner:
             self.knn_models[level] = NearestNeighbors(n_neighbors=20, metric='cosine', n_jobs=-1)
             self.knn_models[level].fit(self.train_features[level])
 
-        # 构建层级映射
+        # Build hierarchical mapping
         self._child_to_parent = {}
         child_parent_pairs = [
             ('species', 'genus'), ('genus', 'family'), ('family', 'superfamily'),
@@ -331,7 +330,7 @@ class TaxonomicAssigner:
                     raw[level] = (preds, raw[level][1], raw[level][2], raw[level][3])
                 prev_preds = preds
 
-        # 应用置信度阈值
+        # Apply confidence threshold
         final = {}
         for level, (preds, dists, topk, conf) in raw.items():
             if confidence_thresh is not None:
@@ -352,14 +351,14 @@ class TaxonomicAssigner:
             }
         return final
 
-# ==================== 主函数 ====================
+# ==================== Main function ====================
 
 def main():
     parser = argparse.ArgumentParser(description="Taxonomic assignment using precomputed embeddings.")
-    # 必须的 COI 和 COI_MAE
+    # Required COI and COI_MAE
     parser.add_argument("--coi_emb", required=True, help="Path to COI embedding numpy file (.npy)")
     parser.add_argument("--coi_mae_emb", required=True, help="Path to COI_MAE embedding numpy file (.npy)")
-    # 可选的其他模态
+    # Optional other modalities
     parser.add_argument("--rn16s_emb", help="Path to 16S embedding numpy file")
     parser.add_argument("--rn16s_index", help="Path to 16S index file (tab-separated, with 'Index' column)")
     parser.add_argument("--h3_emb", help="Path to H3 embedding numpy file")
@@ -370,24 +369,24 @@ def main():
     parser.add_argument("--its1_index", help="Path to ITS1 index file")
     parser.add_argument("--its2_emb", help="Path to ITS2 embedding numpy file")
     parser.add_argument("--its2_index", help="Path to ITS2 index file")
-    # 标签文件（可选）
+    # Label file (optional)
     parser.add_argument("--label_file", help="Optional path to label file (tab-separated, with columns: subclass,order,...,species). If provided, accuracy will be computed.")
-    # 输出
+    # Output
     parser.add_argument("--output_csv", required=True, help="Output CSV file for predictions")
-    # 参数
+    # Parameters
     parser.add_argument("--k", type=int, default=10, help="Number of neighbors for kNN (default: 10)")
     parser.add_argument("--confidence_thresh", type=float, default=None, help="Confidence threshold (p95_ratio) to mark predictions as -1 (uncertain). Default: None (no filtering)")
     parser.add_argument("--enforce_consistency", action="store_true", help="Enforce hierarchical consistency between levels")
     parser.add_argument("--device", default="cuda:0", help="Device (cuda:0 or cpu)")
     args = parser.parse_args()
 
-    # 设置设备
+    # Set device
     device = torch.device(args.device if torch.cuda.is_available() and "cuda" in args.device else "cpu")
     print(f"Using device: {device}")
 
-    # 加载模型和参考数据库
+    # Load model and reference database
     print("Loading model and reference database...")
-    from model import CurriculumDMGHANmae   # 确保 model.py 可导入
+    from model import CurriculumDMGHANmae   # Ensure model.py is importable
     model = CurriculumDMGHANmae(BASE_CONFIG, curriculum_stage=2).to(device)
     model.load_state_dict(torch.load(MODEL_PATH, map_location=device))
     model.eval()
@@ -395,13 +394,13 @@ def main():
         reference_db = pickle.load(f)
     assigner = TaxonomicAssigner(model, reference_db, device=device)
 
-    # 构建数据配置字典
+    # Build the data config dictionary
     data_config = {
         'label_file': args.label_file if args.label_file else None,
         'coi_emb': args.coi_emb,
         'coi_MAE_emb': args.coi_mae_emb,
     }
-    # 可选模态
+    # Optional modalities
     for modal in ['rn16s', 'h3', 'rn18s', 'its1', 'its2']:
         emb_key = f"{modal}_emb"
         idx_key = f"{modal}_index"
@@ -409,17 +408,17 @@ def main():
             data_config[emb_key] = getattr(args, emb_key)
             data_config[idx_key] = getattr(args, idx_key, None)
 
-    # 加载数据
+    # Load data
     print("Loading input embeddings...")
     class_counts = BASE_CONFIG['n_classes']
     full_data = load_independent_as_full_data(data_config, class_counts)
     input_embeds = {modal: full_data[modal].to(device) for modal in ['coi', 'coi_MAE', 'rn16s', 'h3', 'rn18s', 'its1', 'its2'] if modal in full_data}
 
-    # 预测
+    # Prediction
     print("Performing taxonomic assignment...")
     result = assigner.predict(input_embeds, k=args.k, confidence_thresh=args.confidence_thresh, enforce_consistency=args.enforce_consistency)
 
-    # 保存预测结果到 CSV
+    # Save prediction results to CSV
     n_samples = len(full_data['coi'])
     rows = []
     for i in range(n_samples):
@@ -448,7 +447,7 @@ def main():
     df.to_csv(args.output_csv, index=False)
     print(f"Predictions saved to {args.output_csv}")
 
-    # 如果提供了标签文件，计算准确率
+    # If a label file is provided, compute accuracy
     if args.label_file and os.path.exists(args.label_file):
         print("\nComputing classification accuracy...")
         true_labels = {level: full_data['labels'][i].numpy() for i, level in enumerate(['subclass','order','superfamily','family','genus','species'])}
@@ -471,7 +470,7 @@ def main():
         for level in accuracy:
             stats = accuracy[level]
             print(f"{level.capitalize():12} : {stats['correct']:6d} / {stats['total']:6d} = {stats['accuracy']:.4f}")
-        # 保存准确率 CSV
+        # Save accuracy CSV
         acc_csv = args.output_csv.replace('.csv', '_accuracy.csv')
         acc_df = pd.DataFrame.from_dict(accuracy, orient='index')
         acc_df.to_csv(acc_csv)
@@ -481,5 +480,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
